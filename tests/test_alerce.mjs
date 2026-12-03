@@ -5,6 +5,9 @@ import test from "node:test";
 import {
   ALERCE_API_BASE,
   MIN_PLOT_DETECTIONS,
+  TRANSIENT_CLASS,
+  TRANSIENT_CLASSIFIER,
+  TRANSIENT_MIN_PROBABILITY,
   buildEvidenceSummary,
   computeAlternativeSignals,
   fetchObjectLightCurve,
@@ -36,6 +39,25 @@ test("recent event request uses the ALeRCE ZTF endpoint and newest-first orderin
   assert.equal(request.searchParams.get("order_by"), "lastmjd");
   assert.equal(request.searchParams.get("order_mode"), "DESC");
   assert.deepEqual(result, items);
+});
+
+test("recent event request filters to broker-classified transients by default", async () => {
+  let requestedUrl;
+  const capture = async (url) => {
+    requestedUrl = url;
+    return { ok: true, json: async () => ({ items: [] }) };
+  };
+
+  await fetchRecentEvents({ fetchImpl: capture });
+  let request = new URL(requestedUrl);
+  assert.equal(request.searchParams.get("classifier"), TRANSIENT_CLASSIFIER);
+  assert.equal(request.searchParams.get("class"), TRANSIENT_CLASS);
+  assert.equal(request.searchParams.get("probability"), String(TRANSIENT_MIN_PROBABILITY));
+
+  await fetchRecentEvents({ fetchImpl: capture, transientsOnly: false });
+  request = new URL(requestedUrl);
+  assert.equal(request.searchParams.get("classifier"), null);
+  assert.equal(request.searchParams.get("class"), null);
 });
 
 test("light-curve requests URL-encode object identifiers and report HTTP errors", async () => {

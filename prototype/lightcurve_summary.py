@@ -7,6 +7,20 @@ import math
 from statistics import median
 from typing import Mapping, Sequence
 
+# Supernovae rise and fade over weeks to months, so only epochs this close to
+# the brightest point are used for the shape check.
+PEAK_WINDOW_DAYS = 50.0
+# A trend must be at least this steep, and explain at least this much of the
+# scatter, before it counts as a real rise or decline.
+MIN_TREND_RATE = 1e-3  # magnitudes per day
+MIN_TREND_R_SQUARED = 0.3
+# A star explodes once. If the curve climbs back to within this much of its
+# peak, this far from the peak, this many times, the object keeps re-
+# brightening and the rise-and-fade is one cycle of a variable, not an event.
+RECURRENCE_TOLERANCE_MAG = 0.5
+RECURRENCE_MIN_SEPARATION_DAYS = 100.0
+MAX_NEAR_PEAK_RETURNS = 10
+
 
 def summarize_light_curve(rows: Sequence[Mapping[str, str]]) -> dict[str, object]:
     """Return basic features for rows containing mjd, band, and mag columns."""
@@ -64,39 +78,96 @@ def score_supernova_shape(rows: Sequence[Mapping[str, str]]) -> dict[str, object
         (mjd, median(magnitudes))
         for mjd, magnitudes in sorted(epoch_measurements.items())
     ]
-    peak_index = min(range(len(epochs)), key=lambda index: epochs[index][1])
-    before_peak = epochs[:peak_index]
-    after_peak = epochs[peak_index + 1 :]
+    brightest_index = min(range(len(epochs)), key=lambda index: epochs[index][1])
+    brightest_mjd = epochs[brightest_index][0]
+    brightest_mag = epochs[brightest_index][1]
+
+    # A supernova happens once, so the curve should never climb back to near
+    # its peak long before or long after the event. Counting those returns
+    # separates a real transient from one cycle of a variable star.
+    near_peak_returns = sum(
+        1
+        for mjd, mag in epochs
+        if mag <= brightest_mag + RECURRENCE_TOLERANCE_MAG
+        and abs(mjd - brightest_mjd) > RECURRENCE_MIN_SEPARATION_DAYS
+    )
+
+    # Only look near the brightest point. Fitting a line across a multi-year
+    # baseline averages away all structure, so an unrelated variable star
+    # produces a "rise" and a "decline" purely from the sign of the noise.
+    window = [
+        epoch
+        for epoch in epochs
+        if abs(epoch[0] - brightest_mjd) <= PEAK_WINDOW_DAYS
+    ]
+    peak_index = min(range(len(window)), key=lambda index: window[index][1])
+    before_peak = window[:peak_index]
+    after_peak = window[peak_index + 1 :]
 
     result: dict[str, object] = {
         "band": band,
         "epoch_count": len(epochs),
+        "window_epoch_count": len(window),
+        "near_peak_returns": near_peak_returns,
         "shape_score": None,
         "status": "insufficient_data",
-        "explanation": "Need at least two distinct epochs before and after the brightest point in one band.",
+        "explanation": (
+            f"Need at least two distinct epochs before and after the brightest point "
+            f"within {PEAK_WINDOW_DAYS:g} days of it, in one band."
+        ),
     }
     if len(before_peak) < 2 or len(after_peak) < 2:
         return result
 
-    def slope(points: Sequence[tuple[float, float]]) -> float:
+    if near_peak_returns > MAX_NEAR_PEAK_RETURNS:
+        result.update(
+            {
+                "shape_score": 0,
+                "status": "recurring",
+                "peak_mjd": brightest_mjd,
+                "explanation": (
+                    f"The curve returns to within {RECURRENCE_TOLERANCE_MAG:g} mag of its "
+                    f"brightest point {near_peak_returns} times more than "
+                    f"{RECURRENCE_MIN_SEPARATION_DAYS:g} days away from it. A star explodes "
+                    f"once, so this is a repeating variable, not a single event."
+                ),
+            }
+        )
+        return result
+
+    def fit(points: Sequence[tuple[float, float]]) -> tuple[float, float]:
+        """Return the least-squares slope and its R-squared."""
         mean_time = sum(point[0] for point in points) / len(points)
         mean_mag = sum(point[1] for point in points) / len(points)
         numerator = sum(
             (time - mean_time) * (mag - mean_mag) for time, mag in points
         )
         denominator = sum((time - mean_time) ** 2 for time, _ in points)
-        return numerator / denominator
+        if denominator == 0:
+            return 0.0, 0.0
+        slope = numerator / denominator
+        intercept = mean_mag - slope * mean_time
+        residual = sum((mag - (slope * time + intercept)) ** 2 for time, mag in points)
+        total = sum((mag - mean_mag) ** 2 for _, mag in points)
+        return slope, (1 - residual / total) if total else 0.0
 
-    rise_rate = slope(before_peak + [epochs[peak_index]])
-    decline_rate = slope([epochs[peak_index]] + after_peak)
-    score = 50 * int(rise_rate < 0) + 50 * int(decline_rate > 0)
+    rise_rate, rise_r_squared = fit(before_peak + [window[peak_index]])
+    decline_rate, decline_r_squared = fit([window[peak_index]] + after_peak)
+
+    # Require a trend that is both fast enough to see and linear enough to
+    # believe. Testing only the sign of the slope makes noise score as signal.
+    rising = rise_rate < -MIN_TREND_RATE and rise_r_squared > MIN_TREND_R_SQUARED
+    declining = decline_rate > MIN_TREND_RATE and decline_r_squared > MIN_TREND_R_SQUARED
+    score = 50 * int(rising) + 50 * int(declining)
     result.update(
         {
             "shape_score": score,
             "status": "scored",
-            "peak_mjd": epochs[peak_index][0],
+            "peak_mjd": window[peak_index][0],
             "rise_rate_mag_per_day": rise_rate,
             "decline_rate_mag_per_day": decline_rate,
+            "rise_r_squared": rise_r_squared,
+            "decline_r_squared": decline_r_squared,
             "explanation": (
                 "Both a pre-peak brightening trend and a post-peak fading trend are present."
                 if score == 100

@@ -1,5 +1,10 @@
 export const ALERCE_API_BASE = "https://api.alerce.online";
 export const MIN_PLOT_DETECTIONS = 5;
+// Pre-filter the feed to objects the broker's top-level classifier calls
+// transients, so the shape check is applied where rise-and-fade is plausible.
+export const TRANSIENT_CLASSIFIER = "lc_classifier_top";
+export const TRANSIENT_CLASS = "Transient";
+export const TRANSIENT_MIN_PROBABILITY = 0.6;
 
 async function requestJson(path, fetchImpl) {
   const response = await fetchImpl(`${ALERCE_API_BASE}${path}`);
@@ -9,7 +14,11 @@ async function requestJson(path, fetchImpl) {
   return response.json();
 }
 
-export async function fetchRecentEvents({ fetchImpl = fetch, limit = 20 } = {}) {
+export async function fetchRecentEvents({
+  fetchImpl = fetch,
+  limit = 20,
+  transientsOnly = true,
+} = {}) {
   if (!Number.isInteger(limit) || limit < 1 || limit > 100) {
     throw new Error("The event limit must be a whole number from 1 to 100.");
   }
@@ -21,6 +30,15 @@ export async function fetchRecentEvents({ fetchImpl = fetch, limit = 20 } = {}) 
     order_mode: "DESC",
     count: "false",
   });
+  // The broker's top-level classifier does the coarse triage: it separates
+  // one-off transients from periodic and stochastic variables. Asking for
+  // transients first means the rise-and-fade check is applied to objects
+  // where that shape is plausible, instead of to random variable stars.
+  if (transientsOnly) {
+    query.set("classifier", TRANSIENT_CLASSIFIER);
+    query.set("class", TRANSIENT_CLASS);
+    query.set("probability", String(TRANSIENT_MIN_PROBABILITY));
+  }
   const response = await requestJson(`/ztf/v1/objects?${query}`, fetchImpl);
   if (!response || !Array.isArray(response.items)) {
     throw new Error("ALeRCE returned an unexpected recent-object response.");

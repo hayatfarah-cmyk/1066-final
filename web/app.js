@@ -15,6 +15,24 @@ import {
 
 "use strict";
 
+// Supernovae rise and fade over weeks to months, so only epochs this close to
+// the brightest point are used for the shape check. Keep these in sync with
+// prototype/lightcurve_summary.py.
+const PEAK_WINDOW_DAYS = 50;
+// A trend must be at least this steep, and explain at least this much of the
+// scatter, before it counts as a real rise or decline.
+const MIN_TREND_RATE = 1e-3; // magnitudes per day
+const MIN_TREND_R_SQUARED = 0.3;
+// A star explodes once. If the curve climbs back to within this much of its
+// peak, this far from the peak, this many times, the object keeps re-
+// brightening and the rise-and-fade is one cycle of a variable, not an event.
+const RECURRENCE_TOLERANCE_MAG = 0.5;
+const RECURRENCE_MIN_SEPARATION_DAYS = 100;
+const MAX_NEAR_PEAK_RETURNS = 10;
+// How much of the curve the zoomed "around the peak" chart shows either side.
+// Wider than the scoring window so the event has visible context.
+const PLOT_EVENT_DAYS = 120;
+
 const SAMPLE_CURVE = `mjd,band,mag
 60000,g,20.0
 60001,g,19.2
@@ -142,14 +160,48 @@ function readLightCurve(text) {
     peakMjd: null,
     riseRate: null,
     declineRate: null,
-    explanation: "There are not enough observations on both sides of the brightest point to check the shape.",
+    explanation: `There are not enough observations within ${PEAK_WINDOW_DAYS} days on both sides of the brightest point to check the shape.`,
   };
 
-  const before = epochs.slice(0, peakIndex);
-  const after = epochs.slice(peakIndex + 1);
+  // Only look near the brightest point. Fitting a line across a multi-year
+  // baseline averages away all structure, so an unrelated variable star
+  // produces a "rise" and a "decline" purely from the sign of the noise.
+  const brightestMjd = epochs[peakIndex].mjd;
+  const window = epochs.filter((epoch) => Math.abs(epoch.mjd - brightestMjd) <= PEAK_WINDOW_DAYS);
+  let windowPeakIndex = 0;
+  window.forEach((epoch, index) => {
+    if (epoch.magnitude < window[windowPeakIndex].magnitude) windowPeakIndex = index;
+  });
+  const before = window.slice(0, windowPeakIndex);
+  const after = window.slice(windowPeakIndex + 1);
+  result.windowEpochCount = window.length;
+
+  // A supernova happens once, so the curve should never climb back to near
+  // its peak long before or long after the event. Counting those returns
+  // separates a real transient from one cycle of a variable star.
+  const brightestMag = epochs[peakIndex].magnitude;
+  const nearPeakReturns = epochs.filter(
+    (epoch) => epoch.magnitude <= brightestMag + RECURRENCE_TOLERANCE_MAG
+      && Math.abs(epoch.mjd - brightestMjd) > RECURRENCE_MIN_SEPARATION_DAYS,
+  ).length;
+  result.nearPeakReturns = nearPeakReturns;
+  result.peakMjd = brightestMjd;
+
   if (before.length < 2 || after.length < 2) return result;
 
-  const slope = (points) => {
+  if (nearPeakReturns > MAX_NEAR_PEAK_RETURNS) {
+    Object.assign(result, {
+      score: 0,
+      status: "recurring",
+      explanation: `This curve returns to within ${RECURRENCE_TOLERANCE_MAG} mag of its brightest point `
+        + `${nearPeakReturns} times, more than ${RECURRENCE_MIN_SEPARATION_DAYS} days away from it. `
+        + "A star explodes once, so this looks like a repeating variable rather than a single event.",
+    });
+    return result;
+  }
+
+  // Returns the least-squares slope and its R-squared.
+  const fit = (points) => {
     const meanTime = points.reduce((sum, point) => sum + point.mjd, 0) / points.length;
     const meanMagnitude = points.reduce((sum, point) => sum + point.magnitude, 0) / points.length;
     const numerator = points.reduce(
@@ -157,18 +209,41 @@ function readLightCurve(text) {
       0,
     );
     const denominator = points.reduce((sum, point) => sum + (point.mjd - meanTime) ** 2, 0);
-    return numerator / denominator;
+    if (denominator === 0) return { slope: 0, intercept: meanMagnitude, rSquared: 0 };
+    const slope = numerator / denominator;
+    const intercept = meanMagnitude - slope * meanTime;
+    const residual = points.reduce(
+      (sum, point) => sum + (point.magnitude - (slope * point.mjd + intercept)) ** 2,
+      0,
+    );
+    const total = points.reduce((sum, point) => sum + (point.magnitude - meanMagnitude) ** 2, 0);
+    return {
+      slope,
+      intercept,
+      rSquared: total ? 1 - residual / total : 0,
+      fromMjd: points[0].mjd,
+      toMjd: points[points.length - 1].mjd,
+    };
   };
-  const peak = epochs[peakIndex];
-  const riseRate = slope([...before, peak]);
-  const declineRate = slope([peak, ...after]);
-  const score = 50 * Number(riseRate < 0) + 50 * Number(declineRate > 0);
+  const peak = window[windowPeakIndex];
+  const rise = fit([...before, peak]);
+  const decline = fit([peak, ...after]);
+  // Require a trend that is both fast enough to see and linear enough to
+  // believe. Testing only the sign of the slope makes noise score as signal.
+  const rising = rise.slope < -MIN_TREND_RATE && rise.rSquared > MIN_TREND_R_SQUARED;
+  const declining = decline.slope > MIN_TREND_RATE && decline.rSquared > MIN_TREND_R_SQUARED;
+  const score = 50 * Number(rising) + 50 * Number(declining);
   Object.assign(result, {
     score,
     status: "scored",
     peakMjd: peak.mjd,
-    riseRate,
-    declineRate,
+    riseRate: rise.slope,
+    declineRate: decline.slope,
+    riseRSquared: rise.rSquared,
+    declineRSquared: decline.rSquared,
+    // Kept so the chart can draw the exact trends the score was based on.
+    riseFit: { ...rise, passed: rising },
+    declineFit: { ...decline, passed: declining },
     explanation: score === 100
       ? "This curve got brighter before its brightest point and fainter afterwards. That matches the simple pattern this prototype checks for."
       : "This curve does not show both a clear brightening before its brightest point and fading afterwards.",
@@ -203,14 +278,22 @@ function clearError(id) {
   element.hidden = true;
 }
 
-function renderPlot(svg, result) {
+function renderPlot(svg, result, { focus = false } = {}) {
   const namespace = "http://www.w3.org/2000/svg";
   const make = (tag, attributes) => {
     const element = document.createElementNS(namespace, tag);
     Object.entries(attributes).forEach(([name, value]) => element.setAttribute(name, value));
     return element;
   };
-  const points = result.epochs;
+  // A years-long curve drawn in one frame is unreadable, and the score only
+  // looks at a window around the peak anyway. The focused plot zooms to the
+  // event; the full plot keeps the history and shades where the score looked.
+  const peakMjd = result.peakMjd;
+  const hasPeak = Number.isFinite(peakMjd);
+  const points = focus && hasPeak
+    ? result.epochs.filter((point) => Math.abs(point.mjd - peakMjd) <= PLOT_EVENT_DAYS)
+    : result.epochs;
+  if (points.length === 0) return;
   const width = 640;
   const height = 220;
   const padding = { top: 18, right: 20, bottom: 34, left: 54 };
@@ -240,6 +323,19 @@ function renderPlot(svg, result) {
     label.textContent = formatNumber(minMagnitude + fraction * (maxMagnitude - minMagnitude), 2);
     svg.append(label);
   });
+  // On the full view, shade the window the score was computed from, so the
+  // event is findable inside a multi-year curve.
+  if (!focus && hasPeak) {
+    const bandStart = Math.max(peakMjd - PEAK_WINDOW_DAYS, minTime);
+    const bandEnd = Math.min(peakMjd + PEAK_WINDOW_DAYS, maxTime);
+    svg.append(make("rect", {
+      x: x(bandStart), y: padding.top,
+      width: Math.max(x(bandEnd) - x(bandStart), 3),
+      height: height - padding.top - padding.bottom,
+      fill: "#ff8a5b", "fill-opacity": "0.18",
+      stroke: "#ff8a5b", "stroke-opacity": "0.5", "stroke-width": 1,
+    }));
+  }
   const path = points.map((point, index) =>
     `${index === 0 ? "M" : "L"}${x(point.mjd)},${y(point.magnitude)}`,
   ).join(" ");
@@ -253,6 +349,44 @@ function renderPlot(svg, result) {
       fill: "#101820", stroke: "#c5f277", "stroke-width": 2,
     }));
   });
+  // Draw the two trend lines the shape heuristic actually fitted, so the
+  // score is something a viewer can check against the curve rather than
+  // take on trust. Only trends that passed the rate and R-squared gates
+  // are drawn — a drawn line means "this is why it scored".
+  const TREND_COLOR = "#ff8a5b";
+  const clampY = (value) =>
+    Math.min(Math.max(value, padding.top), height - padding.bottom);
+  [result.riseFit, result.declineFit].forEach((fit) => {
+    if (!focus || !fit || !fit.passed) return;
+    svg.append(make("line", {
+      x1: x(fit.fromMjd), y1: clampY(y(fit.slope * fit.fromMjd + fit.intercept)),
+      x2: x(fit.toMjd), y2: clampY(y(fit.slope * fit.toMjd + fit.intercept)),
+      stroke: TREND_COLOR, "stroke-width": 2, "stroke-dasharray": "6 4",
+      "stroke-linecap": "round",
+    }));
+  });
+  if (focus && result.score === 100 && Number.isFinite(result.peakMjd)) {
+    const peak = points.find((point) => point.mjd === result.peakMjd);
+    if (peak) {
+      svg.append(make("circle", {
+        cx: x(peak.mjd), cy: y(peak.magnitude), r: 7,
+        fill: "none", stroke: TREND_COLOR, "stroke-width": 2,
+      }));
+      const peakLabel = make("text", {
+        x: x(peak.mjd), y: Math.max(y(peak.magnitude) - 12, padding.top - 4),
+        fill: TREND_COLOR, "font-size": 10, "font-family": "monospace",
+        "text-anchor": "middle",
+      });
+      peakLabel.textContent = "PEAK";
+      svg.append(peakLabel);
+    }
+    const legend = make("text", {
+      x: padding.left, y: height - 5, fill: TREND_COLOR,
+      "font-size": 10, "font-family": "monospace",
+    });
+    legend.textContent = "- - -  fitted rise and fade";
+    svg.append(legend);
+  }
   const axis = make("text", {
     x: width - padding.right, y: height - 5, fill: "#a7b2b1",
     "font-size": 10, "font-family": "monospace", "text-anchor": "end",
@@ -611,8 +745,22 @@ function renderObjectCurve(detail, oid, detections, cachedAt = null) {
   const plot = document.createElementNS("http://www.w3.org/2000/svg", "svg");
   plot.classList.add("curve-plot");
   plot.setAttribute("role", "img");
-  renderPlot(plot, analysis);
+  const span = analysis.summary.durationDays;
+  const needsZoom = Number.isFinite(analysis.peakMjd) && span > PLOT_EVENT_DAYS * 2;
+
+  // Show the event, not the archive. Drawing years of photometry in one
+  // frame is unreadable, and the decision is made inside a few months.
+  if (needsZoom) {
+    const caption = document.createElement("p");
+    caption.className = "field-help";
+    caption.textContent = analysis.score === 100
+      ? `Around the peak (${PLOT_EVENT_DAYS} days either side of ${Math.round(span)} days on record), with the fitted rise and fade:`
+      : `Around the peak (${PLOT_EVENT_DAYS} days either side of ${Math.round(span)} days on record):`;
+    detail.append(caption);
+  }
+  renderPlot(plot, analysis, { focus: true });
   detail.append(plot);
+
   renderSignals(detail, signals);
   const classifierRegion = document.createElement("div");
   classifierRegion.className = "classifier-region";
@@ -707,6 +855,7 @@ async function loadRecentEvents() {
     status.textContent = `${recentEvents.length} sources · feed updated ${new Date().toLocaleTimeString()}`;
     document.getElementById("feed-state").textContent = "ONLINE";
     preloadAdjacentObject();
+    rankFeedByShape();
   } catch (error) {
     status.textContent = "Refresh failed; showing any previously loaded results.";
     document.getElementById("feed-state").textContent = "RETRY";
@@ -714,6 +863,47 @@ async function loadRecentEvents() {
   } finally {
     refreshInProgress = false;
   }
+}
+
+async function shapeScoreFor(oid) {
+  const points = normalizeAlerceDetections(await fetchObjectLightCurve(oid));
+  const csv = [
+    "mjd,band,mag",
+    ...points.map((point) => `${point.mjd},${point.band},${point.magnitude}`),
+  ].join("\n");
+  return readLightCurve(csv).score;
+}
+
+// Score every object in the feed, then put the clearest rise-and-fade
+// candidates first. Most of what the sky sends is not a transient, so showing
+// the feed in arrival order buries the few curves worth looking at. Runs in
+// the background: a failure here leaves the feed exactly as it was.
+async function rankFeedByShape() {
+  const ranked = recentEvents.slice();
+  if (ranked.length === 0) return;
+  const scores = await Promise.all(
+    ranked.map((event) => shapeScoreFor(event.oid).catch(() => null)),
+  );
+  if (recentEvents.length !== ranked.length) return; // feed refreshed underneath us
+  ranked.forEach((event, index) => {
+    event.shapeScore = scores[index];
+  });
+  const sortKey = (event) => (typeof event.shapeScore === "number" ? event.shapeScore : -1);
+  ranked.sort((left, right) => sortKey(right) - sortKey(left));
+
+  recentEvents = ranked;
+  selectedEventIndex = 0;
+  selectedObjectId = recentEvents[0].oid;
+
+  const matches = scores.filter((score) => score === 100).length;
+  const scored = scores.filter((score) => typeof score === "number").length;
+  document.getElementById("dashboard-status").textContent =
+    `${ranked.length} scanned · ${scored} scored · ${matches} match rise-and-fade`;
+
+  updateRotationStatus();
+  restartRotationProgress();
+  loadObjectDetail(selectedObjectId);
+  preloadAdjacentObject();
 }
 
 function advanceObject(direction = 1) {

@@ -92,6 +92,24 @@ class SummarizeLightCurveTests(unittest.TestCase):
         self.assertIsNone(result["shape_score"])
         self.assertEqual(result["status"], "insufficient_data")
 
+    def test_rejects_a_curve_that_keeps_returning_to_peak_brightness(self):
+        # One clean rise and fade, then the same brightness recovered many
+        # times over the following years: a variable star, not an explosion.
+        rows = [
+            {"mjd": str(60000 + day), "band": "g", "mag": magnitude}
+            for day, magnitude in enumerate(["20.0", "19.2", "18.5", "18.0", "18.3", "18.8", "19.4"])
+        ]
+        rows += [
+            {"mjd": str(60200 + 30 * cycle), "band": "g", "mag": "18.1"}
+            for cycle in range(12)
+        ]
+
+        result = score_supernova_shape(rows)
+
+        self.assertEqual(result["status"], "recurring")
+        self.assertEqual(result["shape_score"], 0)
+        self.assertGreater(result["near_peak_returns"], 10)
+
     def test_rank_command_orders_candidates_by_shape_score(self):
         with tempfile.TemporaryDirectory() as temporary_directory:
             rising_and_fading_path = Path(temporary_directory) / "sn_like.csv"
