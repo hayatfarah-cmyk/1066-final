@@ -349,22 +349,48 @@ function renderPlot(svg, result, { focus = false } = {}) {
       fill: "#101820", stroke: "#c5f277", "stroke-width": 2,
     }));
   });
-  // Draw the two trend lines the shape heuristic actually fitted, so the
-  // score is something a viewer can check against the curve rather than
-  // take on trust. Only trends that passed the rate and R-squared gates
-  // are drawn — a drawn line means "this is why it scored".
+  // Draw the trends the shape heuristic actually fitted, so the score is
+  // something a viewer can check against the curve rather than take on
+  // trust. Only trends that passed the rate and R-squared gates are drawn —
+  // a drawn line means "this is why it scored". Both fits end at the
+  // brightest point, but their least-squares intercepts disagree there, so
+  // drawing each line on its own left the rise and the fade as two detached
+  // dashes. Hinge both on the peak itself and carry each fitted rate out as
+  // the slope: the rates are what the score is made of, and the pair always
+  // reads as one continuous rise and fade meeting at the marked peak.
   const TREND_COLOR = "#ff8a5b";
-  const clampY = (value) =>
-    Math.min(Math.max(value, padding.top), height - padding.bottom);
-  [result.riseFit, result.declineFit].forEach((fit) => {
-    if (!focus || !fit || !fit.passed) return;
-    svg.append(make("line", {
-      x1: x(fit.fromMjd), y1: clampY(y(fit.slope * fit.fromMjd + fit.intercept)),
-      x2: x(fit.toMjd), y2: clampY(y(fit.slope * fit.toMjd + fit.intercept)),
-      stroke: TREND_COLOR, "stroke-width": 2, "stroke-dasharray": "6 4",
-      "stroke-linecap": "round",
+  const { riseFit, declineFit } = result;
+  const trendPeak = focus && hasPeak && points.length
+    ? points.reduce((best, point) =>
+      Math.abs(point.mjd - peakMjd) < Math.abs(best.mjd - peakMjd) ? point : best)
+    : null;
+  if (trendPeak && (riseFit?.passed || declineFit?.passed)) {
+    const hingeX = x(trendPeak.mjd);
+    const hingeY = y(trendPeak.magnitude);
+    const magnitudeToPixels = (height - padding.top - padding.bottom) / (maxMagnitude - minMagnitude);
+    // Shorten an arm that would leave the plot rather than bending it, so a
+    // clipped end still shows the rate it was drawn with.
+    const arm = (fit, endMjd) => {
+      const endX = x(endMjd);
+      const endY = hingeY + fit.slope * (endMjd - trendPeak.mjd) * magnitudeToPixels;
+      let fraction = 1;
+      const stopAt = (value, from, low, high) => {
+        if (value > high) fraction = Math.min(fraction, (high - from) / (value - from));
+        else if (value < low) fraction = Math.min(fraction, (low - from) / (value - from));
+      };
+      stopAt(endX, hingeX, padding.left, width - padding.right);
+      stopAt(endY, hingeY, padding.top, height - padding.bottom);
+      return `${hingeX + fraction * (endX - hingeX)},${hingeY + fraction * (endY - hingeY)}`;
+    };
+    const steps = [];
+    if (riseFit?.passed) steps.push(`M${arm(riseFit, riseFit.fromMjd)}`, `L${hingeX},${hingeY}`);
+    else steps.push(`M${hingeX},${hingeY}`);
+    if (declineFit?.passed) steps.push(`L${arm(declineFit, declineFit.toMjd)}`);
+    svg.append(make("path", {
+      d: steps.join(" "), fill: "none", stroke: TREND_COLOR, "stroke-width": 2,
+      "stroke-dasharray": "6 4", "stroke-linecap": "round", "stroke-linejoin": "round",
     }));
-  });
+  }
   if (focus && result.score === 100 && Number.isFinite(result.peakMjd)) {
     const peak = points.find((point) => point.mjd === result.peakMjd);
     if (peak) {
